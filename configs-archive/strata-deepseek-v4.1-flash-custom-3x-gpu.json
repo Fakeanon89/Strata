@@ -1,0 +1,55 @@
+{
+ "exe": "H:\\Strata\\engine-dsv41\\custom-cuda12-sm70\\strata-dsv41.exe",
+ "args": [
+  "--pack",
+  "H:\\LLM-model\\Unsloth-Qwen3.8-Flash-Next-GGUF\\packs\\deepseek-v4.1-flash-ist-das-2.00bpw",
+  "--gpus",
+  "0,1,2",
+  "--max-context",
+  "262144",
+  "--eos",
+  "1",
+  "--vision",
+  "on",
+  "--dspark",
+  "none",
+  "--reserve-mib",
+  "600"
+ ],
+ "cwd": "H:\\Strata",
+ "tokenizer": "H:\\LLM-model\\Unsloth-Qwen3.8-Flash-Next-GGUF\\packs\\deepseek-v4.1-flash-ist-das-2.00bpw\\tokenizer",
+ "model_name": "deepseek-v4.1-flash",
+ "arch": "deepseek41",
+ "log": "H:\\Strata\\strata-deepseek-v4.1-flash-custom-3x-gpu.log",
+ "lib_dirs": [
+  "H:\\Strata\\engine-dsv41\\custom-cuda12-sm70"
+ ],
+ "port": 8080,
+ "engine_ready_s": 3600,
+ "env": {
+  "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+  "CUDA_VISIBLE_DEVICES": "0,1,2"
+ },
+ "gpu": [
+  0,
+  1,
+  2
+ ],
+ "gpus_asked": true,
+ "args_written": [
+  "--pack",
+  "H:\\LLM-model\\Unsloth-Qwen3.8-Flash-Next-GGUF\\packs\\deepseek-v4.1-flash-ist-das-2.00bpw",
+  "--gpus",
+  "0,1,2",
+  "--max-context",
+  "262144",
+  "--eos",
+  "1",
+  "--vision",
+  "on",
+  "--dspark",
+  "none",
+  "--reserve-mib",
+  "600"
+ ]
+}

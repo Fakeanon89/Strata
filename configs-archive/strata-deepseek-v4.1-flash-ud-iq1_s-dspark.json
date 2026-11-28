@@ -1,0 +1,59 @@
+{
+  "exe": "H:\\Strata\\engine-dsv41\\custom-cuda12-sm70\\strata-dsv41.exe",
+  "args": [
+    "--pack",
+    "H:\\LLM-model\\unsloth-DeepSeek-V4.1-Flash-1017-GGUF\\UD-IQ1_S\\maya-ds4-dspark",
+    "--gpus",
+    "0,1,2",
+    "--max-context",
+    "262144",
+    "--eos",
+    "1",
+    "--vision",
+    "on",
+    "--dspark",
+    "on",
+    "--dspark-conf",
+    "0.65",
+    "--reserve-mib",
+    "600"
+  ],
+  "cwd": "H:\\Strata",
+  "tokenizer": "H:\\LLM-model\\unsloth-DeepSeek-V4.1-Flash-1017-GGUF\\UD-IQ1_S\\maya-ds4-dspark\\tokenizer",
+  "model_name": "deepseek-v4.1-flash-ud-iq1_s-dspark",
+  "arch": "deepseek41",
+  "log": "H:\\Strata\\strata-deepseek-v4.1-flash-ud-iq1_s-dspark.log",
+  "lib_dirs": [
+    "H:\\Strata\\engine-dsv41\\custom-cuda12-sm70"
+  ],
+  "port": 8080,
+  "engine_ready_s": 3600,
+  "env": {
+    "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+    "CUDA_VISIBLE_DEVICES": "1,0,2"
+  },
+  "gpu": [
+    0,
+    1,
+    2
+  ],
+  "gpus_asked": true,
+  "args_written": [
+    "--pack",
+    "H:\\LLM-model\\unsloth-DeepSeek-V4.1-Flash-1017-GGUF\\UD-IQ1_S\\maya-ds4-dspark",
+    "--gpus",
+    "0,1,2",
+    "--max-context",
+    "262144",
+    "--eos",
+    "1",
+    "--vision",
+    "on",
+    "--dspark",
+    "on",
+    "--dspark-conf",
+    "0.65",
+    "--reserve-mib",
+    "600"
+  ]
+}

@@ -32,12 +32,8 @@ td.log
 /models/
 /packs/
 /mtp/
-/run-*.bat
 /run-*.sh
-/strata-*.json
 /strata-*.log
-/build-strata.bat
-/build-strata-cuda12.bat
 /build-cuda12/
 /.strata-mcp/
 
@@ -48,6 +44,9 @@ build-vision-cuda12.bat
 
 # setup.py outputs (engine, downloads) and release builds
 /engine/
+/engine-dsv41/
+/engine-feed/
+/ds-pictures/
 /engine-sycl/
 /engine-cuda12/
 /build-release*/

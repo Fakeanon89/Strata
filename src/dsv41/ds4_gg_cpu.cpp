@@ -16,6 +16,7 @@
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/cpu/iq_avx512.hpp"
 
+#include <chrono>
 #include <mutex>
 #include <vector>
 #if defined(_MSC_VER)
@@ -92,10 +93,52 @@ void gg_cpu_quant(int act, const float* x, int k, void* dst) {
 // min_tokens(type) and these rows from there.  DS4_GG_IQ256=0 never takes them, =1 always (the old opt-in).
 static int g_iq256 = -1;   // -1: from the environment and the CPU, 0 off, 1 always, 2 from min_tokens(type)
 void gg_cpu_set_iq256(int mode) { g_iq256 = mode; }
-// IQ1_M from one token too: ggml's own IQ1_M dot (and IQ1_S's) uses _pdep_u64 where the build has BMI2, which AMD Zen 1/2 run in
-// microcode - 1.8 GB/s against these rows' 33 GB/s on an EPYC 7452 (a 2.00 set decodes 3x slower on one card), 19-31 GB/s on Intel.
-// The rows are bit-identical, so taking them at every token count only changes the speed.
-static int min_tokens(int type) { return type == 21 ? 1 : type == 29 ? 1 : 2; }
+static bool own_ok(int type, int impl);
+// IQ1_S (type 19) at 1 token: timed once against ggml-cpu's vec_dot when DS4_IQ1S_ROWS is unset (Zen 3 ~1.25x faster).
+static int iq1s_min_tokens() {
+    static const int mt = [] {
+        if (const char* v = std::getenv("DS4_IQ1S_ROWS")) return std::atoi(v) != 0 ? 1 : 2;
+        if (!own_ok(19, 0)) return 2;
+        const ggml_type_traits_cpu* tc = ggml_get_type_traits_cpu(GGML_TYPE_IQ1_S);
+        const ggml_type_traits_cpu* q8 = tc ? ggml_get_type_traits_cpu(tc->vec_dot_type) : nullptr;
+        if (!tc || !tc->vec_dot || !q8 || !q8->from_float) return 2;
+        const int n = 2048, rows = 128;
+        const size_t rb = ggml_row_size(GGML_TYPE_IQ1_S, n), bb = ggml_type_size(GGML_TYPE_IQ1_S), ab = ggml_row_size(tc->vec_dot_type, n);
+        uint64_t st = 0x517cc1b727220a95ull;
+        auto next = [&st] { st ^= st << 13; st ^= st >> 7; st ^= st << 17; return st; };
+        std::vector<uint8_t> w(rb * rows), a(ab);
+        for (auto& b : w) b = (uint8_t) next();
+        for (size_t o = 0; o < w.size(); o += bb) {
+            const ggml_fp16_t d = ggml_fp32_to_fp16(0.002f + 0.001f * (float) (next() % 16));
+            std::memcpy(&w[o], &d, sizeof d);
+        }
+        std::vector<float> x(n), o0(rows), o1(rows);
+        for (auto& v : x) v = ((float) (next() % 2001) - 1000.0f) * 1e-3f;
+        q8->from_float(x.data(), a.data(), n);
+        const void* ap[1] = {a.data()};
+        float* p1[1] = {o1.data()};
+        for (int r = 0; r < rows; ++r) tc->vec_dot(n, &o0[(size_t) r], 0, w.data() + (size_t) r * rb, 0, ap[0], 0, 1);
+        strata::kernels::cpu::iq256x_rows(19, w.data(), rb, n, ap, 1, p1, 0, rows);
+        double t0 = 1e30, t1 = 1e30;
+        for (int it = 0; it < 5; ++it) {
+            const auto a0 = std::chrono::steady_clock::now();
+            for (int r = 0; r < rows; ++r) tc->vec_dot(n, &o0[(size_t) r], 0, w.data() + (size_t) r * rb, 0, ap[0], 0, 1);
+            const auto b0 = std::chrono::steady_clock::now();
+            strata::kernels::cpu::iq256x_rows(19, w.data(), rb, n, ap, 1, p1, 0, rows);
+            const auto c0 = std::chrono::steady_clock::now();
+            const double d0 = std::chrono::duration<double, std::micro>(b0 - a0).count();
+            const double d1 = std::chrono::duration<double, std::micro>(c0 - b0).count();
+            if (d0 < t0) t0 = d0;
+            if (d1 < t1) t1 = d1;
+        }
+        const int res = t1 < 0.95 * t0 ? 1 : 2;
+        if (dbg() || std::getenv("DS4_GG_VERBOSE"))
+            std::fprintf(stderr, "ds4: CPU lane IQ1_S 1-tok: ggml %.0f us vs avx2 %.0f us -> min_t=%d\n", t0, t1, res);
+        return res;
+    }();
+    return mt;
+}
+static int min_tokens(int type) { return type == 19 ? iq1s_min_tokens() : type == 21 ? 1 : type == 29 ? 1 : 2; }
 static bool own_ok(int type, int impl) {
     static std::once_flag once[2][32];
     static bool ok[2][32];
@@ -122,28 +165,40 @@ static bool own_ok(int type, int impl) {
                 std::memcpy(&w[o], &d, sizeof d);
             }
         }
-        for (int nt : {1, 2, 3, 4, 5, 6, 8, 16, 33}) {
-            std::vector<std::vector<uint8_t>> a((size_t) nt, std::vector<uint8_t>(ab));
-            std::vector<const void*> ap((size_t) nt);
-            std::vector<std::vector<float>> o0((size_t) nt, std::vector<float>(rows)), o1 = o0;
-            std::vector<float*> p1((size_t) nt);
-            for (int t = 0; t < nt; ++t) {
-                std::vector<float> x((size_t) n);
-                for (auto& v : x) v = ((float) (next() % 2001) - 1000.0f) * 1e-3f;
-                q8->from_float(x.data(), a[(size_t) t].data(), n);
-                ap[(size_t) t] = a[(size_t) t].data();
-                p1[(size_t) t] = o1[(size_t) t].data();
-                for (int r = 0; r < rows; ++r) tc->vec_dot(n, &o0[(size_t) t][(size_t) r], 0, w.data() + (size_t) r * rb, 0, ap[(size_t) t], 0, 1);
-            }
-            if (impl == 1) strata::kernels::cpu::iq512x_rows(type, w.data(), rb, n, ap.data(), nt, p1.data(), 0, rows);
-            else strata::kernels::cpu::iq256x_rows(type, w.data(), rb, n, ap.data(), nt, p1.data(), 0, rows);
-            for (int t = 0; t < nt; ++t)
-                if (std::memcmp(o0[(size_t) t].data(), o1[(size_t) t].data(), rows * sizeof(float)) != 0) {
-                    if (dbg() || std::getenv("DS4_GG_VERBOSE")) std::fprintf(stderr, "ds4: CPU lane type %d: AVX2 rows differ from ggml-cpu's dot at %d tokens, not used\n", type, nt);
-                    return;
+        const int fma_modes[4] = {0, 3, 1, 2};
+        const int n_modes = (type == 19 && impl == 0) ? 4 : 1;
+        for (int mi = 0; mi < n_modes; ++mi) {
+            if (type == 19 && impl == 0) strata::kernels::cpu::iq256x_set_iq1_fma(fma_modes[mi]);
+            bool match = true;
+            for (int nt : {1, 2, 3, 4, 5, 6, 8, 16, 33}) {
+                std::vector<std::vector<uint8_t>> a((size_t) nt, std::vector<uint8_t>(ab));
+                std::vector<const void*> ap((size_t) nt);
+                std::vector<std::vector<float>> o0((size_t) nt, std::vector<float>(rows)), o1 = o0;
+                std::vector<float*> p1((size_t) nt);
+                for (int t = 0; t < nt; ++t) {
+                    std::vector<float> x((size_t) n);
+                    for (auto& v : x) v = ((float) (next() % 2001) - 1000.0f) * 1e-3f;
+                    q8->from_float(x.data(), a[(size_t) t].data(), n);
+                    ap[(size_t) t] = a[(size_t) t].data();
+                    p1[(size_t) t] = o1[(size_t) t].data();
+                    for (int r = 0; r < rows; ++r) tc->vec_dot(n, &o0[(size_t) t][(size_t) r], 0, w.data() + (size_t) r * rb, 0, ap[(size_t) t], 0, 1);
                 }
+                if (impl == 1) strata::kernels::cpu::iq512x_rows(type, w.data(), rb, n, ap.data(), nt, p1.data(), 0, rows);
+                else strata::kernels::cpu::iq256x_rows(type, w.data(), rb, n, ap.data(), nt, p1.data(), 0, rows);
+                for (int t = 0; t < nt; ++t)
+                    if (std::memcmp(o0[(size_t) t].data(), o1[(size_t) t].data(), rows * sizeof(float)) != 0) {
+                        match = false;
+                        break;
+                    }
+                if (!match) break;
+            }
+            if (match) {
+                ok[impl][k] = true;
+                return;
+            }
         }
-        ok[impl][k] = true;
+        if (dbg() || std::getenv("DS4_GG_VERBOSE"))
+            std::fprintf(stderr, "ds4: CPU lane type %d: AVX2 rows differ from ggml-cpu's dot, not used\n", type);
     });
     return ok[impl][k];
 }
@@ -210,8 +265,9 @@ static int use_iq256(int type, int nt) {
     if (g_iq256 == 0) return 0;
     if (want_512(type, nt) && own_ok(type, 1)) return 2;
     if (!strata::kernels::cpu::iq256x_supported(type)) return 0;
+    if (!own_ok(type, 0)) return 0;
     if (g_iq256 == 2 && nt < min_tokens(type)) return 0;
-    return own_ok(type, 0) ? 1 : 0;
+    return 1;
 }
 
 static void dots(int type, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {

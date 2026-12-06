@@ -60,3 +60,11 @@ cmake -B build-dsv41-sm70 -G Ninja -DSTRATA_BUILD_DSV41=ON -DCMAKE_CUDA_ARCHITEC
 ninja -C build-dsv41-sm70 strata-dsv41
 ```
 The output binary is placed in `engine-dsv41\custom-cuda12-sm70\strata-dsv41.exe`.
+
+---
+
+## Ported `project-maya` (`v1.2.1`) DeepSeek-V4.1 Patches
+
+* **`take_table_input` (`src/dsv41/ds4_cache_swap.hpp`, `src/dsv41/ds4_model.cu`):** Lockless 4-slot ring (`kTabIn = 4`) + per-slot `tab_ev` events on non-head GPUs in `tick_flush()`, eliminating multi-GPU `cudaStreamSynchronize` host stalls.
+* **`DS4_SKIP_UNPICKED_ROWS=1536` + `spec_k` (`src/dsv41/ds4_model.cu`):** CUDA default raised from `0` to `1536` rows so small/medium chunks stream only picked experts, with shallow-ring lookahead (`DS4_SPEC_HEAD`).
+* **Vectorized AVX2/F16C `IQ1_S` CPU-lane kernel (`src/kernels/cpu/iq_avx2.cpp`, `src/dsv41/ds4_gg_cpu.cpp`):** 16-block vectorized `iq1s_rows_avx2` (no `_pdep`), bit-identical to `ggml-cpu` and auto-benchmarked at load (`x1.46` at 1 token, `x2.48` at 4 tokens on Ryzen 5 5600X).

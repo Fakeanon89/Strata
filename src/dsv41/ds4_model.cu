@@ -14,6 +14,7 @@
 // and after the last layer logits = head(rmsnorm(sum_s pre[s] h[s])).
 #include "ds4_marks.hpp"
 #include "ds4_ring_link.hpp"
+#include "ds4_cache_swap.hpp"
 #include "ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
 #include "ds4_model.hpp"
 #include "ds4_pick_rule.hpp"
@@ -771,6 +772,7 @@ struct Chunk {
     std::vector<cudaEvent_t> stage_ev, ring_fill, ring_free;   // a staging slot's DMA out; a ring slot's DMA in, its use
     int spec_k = -1, spec_il = -1, n_spec = 0;   // the likely items queued last: (chunk, layer), how many, from where
     size_t spec_begin = 0;
+    bool spec_said = false;
     std::vector<int> fl_layers, fl_T;        // the device's trunk layers in order; the run's chunk sizes
     int fl_yoco = -1, fl_cut_k = 0, fl_cut_r = 0;   // Run::yoco / cut_k / cut_r: what a layer's chunk streams for
     int bc_n = 0, bc_w = 0;                  // a batch's compacted bounds: bc_n regions of bc_w, by batch count
@@ -1588,8 +1590,11 @@ struct Model::Impl {
         unsigned gen = 0;
     };
     static constexpr int kRcUpd = 8192;
+    static constexpr int kTabIn = 4;            // (a device's table inputs, taken in turn: take_table_input)
     std::vector<cudaStream_t> rc_cs;            // a device's copy stream for the fills
     std::vector<cudaEvent_t> rc_go;             // (the fills after the main stream's work so far)
+    std::vector<cudaEvent_t> tab_ev;            // [device * kTabIn + input]: after the tab_set that read the input
+    std::vector<int> tab_next;                  // [device]: the input taken next
     std::mutex rc_mu;
     std::condition_variable rc_cv;
     std::deque<RcJob> rc_q;
@@ -1940,6 +1945,14 @@ struct Model::Impl {
         for (const ProfMark& m : prof_marks) {
             if (m.dev < 0 || (size_t) m.dev >= prof_pool.size()) continue;
             if (cudaSetDevice(m.dev) == cudaSuccess) (void) cudaEventDestroy(m.ev);
+        }
+        for (size_t di = 0; di < devs.size(); ++di) {
+            cudaSetDevice(devs[di].id);
+            if (di < rc_go.size() && rc_go[di]) (void) cudaEventDestroy(rc_go[di]);
+            for (int k = 0; k < kTabIn; ++k) {
+                const size_t idx = di * (size_t) kTabIn + (size_t) k;
+                if (idx < tab_ev.size() && tab_ev[idx]) (void) cudaEventDestroy(tab_ev[idx]);
+            }
         }
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
@@ -4424,19 +4437,25 @@ struct Model::Impl {
         // row of it picked - the copies of its layer wait for the layer's routing (routed_layer / routed_chunk, the
         // experts' row bounds in routed_bounds), then copy the picked ones into the same slots and batches
         std::vector<char> skip_k;     // chunk k streams only its picks
+        std::vector<char> spec_k;     // chunk k copies its ring ahead of routing, then skips unpicked (shallow ring)
         bool skips(int k) const { return k >= 0 && (size_t) k < skip_k.size() && skip_k[(size_t) k]; }
+        bool spec(int k) const { return k >= 0 && (size_t) k < spec_k.size() && spec_k[(size_t) k]; }
         int routed_layer = -1, routed_chunk = -1;
         std::vector<int> routed_bounds;
         size_t skipped = 0, copied = 0;
     };
     // chunks of up to this many rows stream only the experts they pick (DS4_SKIP_UNPICKED_ROWS=N; DS4_SKIP_UNPICKED=1:
-    // every chunk); 0 (default): every chunk streams every expert of its layers
+    // every chunk); CUDA default 1536 (Project Maya), 0 off
     static int skip_unpicked_rows() {
         static const int n = [] {
             const char* v = std::getenv("DS4_SKIP_UNPICKED");
             if (v != nullptr && std::atoi(v) != 0) return INT_MAX;
             const char* r = std::getenv("DS4_SKIP_UNPICKED_ROWS");
+#if defined(STRATA_USE_HIP)
             return r != nullptr ? std::max(0, std::atoi(r)) : 0;
+#else
+            return r != nullptr ? std::max(0, std::atoi(r)) : 1536;
+#endif
         }();
         return n;
     }
@@ -4486,13 +4505,13 @@ struct Model::Impl {
         const int P = Chunk::kParts;
         while (S.cp < S.b.size() && S.cp < S.kp + P) {
             const Batch& bt = S.b[S.cp];
-            // a chunk that streams only its picks waits for its layer's routing
+            // a chunk that streams only its picks waits for its layer's routing (or queues ahead for shallow ring when spec)
             const bool skip_unpicked = S.skips(bt.k);
-            if (skip_unpicked && (bt.il != S.routed_layer || bt.k != S.routed_chunk)) break;
+            if (skip_unpicked && (bt.il != S.routed_layer || bt.k != S.routed_chunk) && !S.spec(bt.k)) break;
             const int half = (int) (S.cp % P);
             const Layer& l0 = L[(size_t) bt.il];
             const auto picked = [&](int i) {
-                if (!skip_unpicked) return true;
+                if (!skip_unpicked || bt.il != S.routed_layer || bt.k != S.routed_chunk) return true;
                 const size_t v = (size_t) l0.n_slots + (size_t) bt.j0 + (size_t) i;   // (the streamed ones' virtual slots)
                 return S.routed_bounds[v + 1] > S.routed_bounds[v];
             };
@@ -8835,11 +8854,19 @@ struct Model::Impl {
         if (!rc_upd.empty()) return true;
         std::string e0;
         rc_go.assign(devs.size(), nullptr);
+        tab_ev.assign(devs.size() * (size_t) kTabIn, nullptr);
+        tab_next.assign(devs.size(), 0);
         rc_upd.assign(devs.size(), nullptr);
         for (size_t di = 0; di < devs.size(); ++di) {
             cudaSetDevice(devs[di].id);
             cudaEventCreateWithFlags(&rc_go[di], cudaEventDisableTiming);
-            if (!hmap(rc_upd[di], (size_t) 2 * kRcUpd, e0)) {
+            for (int k = 0; k < kTabIn; ++k)
+                if (cudaEventCreateWithFlags(&tab_ev[di * (size_t) kTabIn + (size_t) k], cudaEventDisableTiming) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    rc_upd.clear();
+                    return false;
+                }
+            if (!hmap(rc_upd[di], (size_t) kTabIn * 2 * kRcUpd, e0)) {
                 rc_upd.clear();
                 return false;
             }
@@ -8863,20 +8890,46 @@ struct Model::Impl {
             const std::vector<unsigned long long>& u = tick_upd[di];
             if (u.empty() && jobs.empty()) continue;
             cudaSetDevice(devs[di].id);
-            const int n = (int) std::min<size_t>(u.size() / 2, (size_t) kRcUpd);
-            if (n > 0) {
-                // tab_set reads this host-mapped input only when it eventually executes. Before every overwrite,
-                // finish all earlier work on this stream (in particular back-to-back cache_drain / rc_drain flushes).
-                // Ordinary forward ticks already synchronized this stream, so their added wait is normally a no-op.
-                // (Project Maya 32f3c8c, handmade0octopus)
-                const cudaError_t update_sync = cudaStreamSynchronize(devs[di].st);
-                if (update_sync != cudaSuccess) {
-                    std::fprintf(stderr, "ds4: table-input predecessor sync: %s - the expert tables are unknown\n",
-                                 cudaGetErrorString(update_sync));
+            for (size_t done = 0; done < u.size() / 2; done += (size_t) kRcUpd) {
+                const int n = (int) std::min<size_t>(u.size() / 2 - done, (size_t) kRcUpd);
+                if (n <= 0) continue;
+                // tab_set reads this host-mapped input only when it eventually executes. On head_dev all earlier work
+                // on the stream already finished before/at window end; on non-head GPUs of a multi-GPU split, use
+                // per-slot events (take_table_input, Project Maya) so we never stall on another GPU's stream.
+                if ((int) di == head_dev) {
+                    const cudaError_t update_sync = cudaStreamSynchronize(devs[di].st);
+                    if (update_sync != cudaSuccess) {
+                        std::fprintf(stderr, "ds4: table-input predecessor sync: %s - the expert tables are unknown\n",
+                                     cudaGetErrorString(update_sync));
+                        std::abort();
+                    }
+                    std::memcpy(rc_upd[di], u.data() + done * 2, (size_t) n * 16);
+                    tab_set(rc_upd[di], n, devs[di].st);
+                    continue;
+                }
+                cudaError_t te = cudaSuccess;
+                cudaEvent_t* ev = &tab_ev[di * (size_t) kTabIn];
+                const int k = strata::ds4::take_table_input(tab_next[di], kTabIn, [&](int i) {
+                    te = cudaEventQuery(ev[i]);
+                    return te == cudaSuccess ? 0 : te == cudaErrorNotReady ? 1 : -1;
+                }, [&](int i) {
+                    te = cudaEventSynchronize(ev[i]);
+                    return te == cudaSuccess;
+                });
+                if (k < 0) {
+                    std::fprintf(stderr, "ds4: table-input predecessor wait: %s - the expert tables are unknown\n",
+                                 cudaGetErrorString(te));
                     std::abort();
                 }
-                std::memcpy(rc_upd[di], u.data(), (size_t) n * 16);
-                tab_set(rc_upd[di], n, devs[di].st);
+                unsigned long long* in = rc_upd[di] + (size_t) k * 2 * kRcUpd;
+                std::memcpy(in, u.data() + done * 2, (size_t) n * 16);
+                tab_set(in, n, devs[di].st);
+                te = cudaEventRecord(ev[k], devs[di].st);
+                if (te != cudaSuccess) {
+                    std::fprintf(stderr, "ds4: table-input event: %s - the expert tables are unknown\n",
+                                 cudaGetErrorString(te));
+                    std::abort();
+                }
             }
             cudaEventRecord(rc_go[di], devs[di].st);
         }
@@ -12089,9 +12142,30 @@ struct Model::Impl {
                 for (int j0 = 0; j0 < (int) L0.host_list.size(); j0 += B)
                     S.b.push_back({k, il, j0, std::min(B, (int) L0.host_list.size() - j0)});
             }
-        if (skip_unpicked_rows() > 0) {   // (before the read-ahead thread starts: it reads skip_k)
+        {   // (before the read-ahead thread starts: it reads skip_k)
+            size_t cold = 0, n_l = 0;
+            for (const Layer& l0 : L)
+                for (int m = 0; m < l0.nm && !l0.mtp; ++m)
+                    if (member(l0, m).dev == di) cold += l0.host_list.size(), ++n_l;
+            const int sur = skip_unpicked_rows();
+            const bool shallow = sur > 0 && n_l > 0 && (size_t) c.ring_n * 2 * n_l < cold;
             S.skip_k.assign((size_t) nk, 0);
-            for (int k = 0; k < nk; ++k) S.skip_k[(size_t) k] = run.T[(size_t) k] <= skip_unpicked_rows();
+            S.spec_k.assign((size_t) nk, 0);
+            static const bool spec_head = [] {
+                const char* v = std::getenv("DS4_SPEC_HEAD");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            for (int k = 0; k < nk && !c.flow; ++k) {
+                const bool few = run.T[(size_t) k] <= sur;
+                S.skip_k[(size_t) k] = (shallow || few) ? 1 : 0;
+                S.spec_k[(size_t) k] = (spec_head && shallow && !few && c.stage == nullptr) ? 1 : 0;
+                if (S.spec_k[(size_t) k] && !c.spec_said) {
+                    c.spec_said = true;
+                    std::fprintf(stderr, "ds4: CUDA%d prompt copies: a layer's first %d experts go out before its routing "
+                                         "(its ring holds %d of them; DS4_SPEC_HEAD=0: after it)\n",
+                                 d.id, c.ring_n, c.ring_n);
+                }
+            }
         }
         if (!S.b.empty() && c.ring == nullptr) {
             err = "no slots to stream experts into on CUDA" + std::to_string(d.id);

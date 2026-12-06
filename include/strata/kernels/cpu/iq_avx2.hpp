@@ -27,6 +27,7 @@ void iq256_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const 
 /// order, so a token's dot is ggml-cpu's vec_dot bit for bit at any number of tokens (the main engine's iq256_* are unchanged),
 /// and IQ1_M (29), whose ggml dot is single-token.  The caller checks AVX2 support.
 bool iq256x_supported(int ggml_type) noexcept;
+void iq256x_set_iq1_fma(int mode) noexcept;
 void iq256x_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                  float* const* out, int r0, int r1);
 

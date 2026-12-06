@@ -23,9 +23,7 @@
                  "int8",
                  "--kv-resident",
                  "32768",
-                 "--vision",
-                 "--pipeline-windows",
-                 "2"
+                 "--vision"
              ],
     "cwd":  "G:\\LLM\\Strata_for_Q3.8FN",
     "tokenizer":  "G:\\LLM\\models\\Unsloth-Qwen3.8-Flash-Next-GGUF\\packs\\unsloth-ud-iq4_xs\\tokenizer",
@@ -39,16 +37,7 @@
     "env":  {
                 "CUDA_DEVICE_ORDER":  "PCI_BUS_ID",
                 "STRATA_HC_Q8":  "1",
-                "STRATA_ROUTE_TAIL_SKIP":  "0",
-                "STRATA_ADAPT_LAG":  "2",
-                "STRATA_CPU_IQ_ALL_EXACT1":  "1",
-                "STRATA_SIDE_MIXER":  "2",
-                "STRATA_ATTN_DAILY":  "1",
-                "STRATA_GR_UP75":  "1",
-                "STRATA_GU_SWIGLU":  "1",
-                "STRATA_QSA_ROWS":  "1",
-                "STRATA_HC_UPMIX":  "1",
-                "STRATA_SPEC_COST":  "1"
+                "STRATA_ROUTE_TAIL_SKIP":  "0"
             },
     "gpu":  [
                 0,

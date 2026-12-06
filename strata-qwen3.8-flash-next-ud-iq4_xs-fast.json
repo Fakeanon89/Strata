@@ -1,0 +1,74 @@
+﻿{
+    "exe":  "G:\\LLM\\Strata_for_Q3.8FN\\engine\\custom-cuda12-sm70\\strata.exe",
+    "args":  [
+                 "--pack",
+                 "G:\\LLM\\models\\Unsloth-Qwen3.8-Flash-Next-GGUF\\packs\\unsloth-ud-iq4_xs",
+                 "--native",
+                 "G:\\LLM\\models\\Unsloth-Qwen3.8-Flash-Next-GGUF\\models\\unsloth-UD-IQ4_XS\\Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf",
+                 "--expert-profile",
+                 "G:\\LLM\\Strata_for_Q3.8FN\\data\\expert-profile.bin",
+                 "--expert-cache",
+                 "auto",
+                 "--prefill",
+                 "auto",
+                 "--spec",
+                 "4",
+                 "--spec-min-p",
+                 "0.5",
+                 "--mtp",
+                 "G:\\LLM\\models\\Unsloth-Qwen3.8-Flash-Next-GGUF\\mtp\\rt",
+                 "--max-context",
+                 "262144",
+                 "--kv",
+                 "int8",
+                 "--kv-resident",
+                 "32768",
+                 "--vision",
+                 "--pipeline-windows",
+                 "2"
+             ],
+    "cwd":  "G:\\LLM\\Strata_for_Q3.8FN",
+    "tokenizer":  "G:\\LLM\\models\\Unsloth-Qwen3.8-Flash-Next-GGUF\\packs\\unsloth-ud-iq4_xs\\tokenizer",
+    "model_name":  "qwen3.8-flash-next-unsloth-ud-iq4_xs",
+    "log":  "G:\\LLM\\Strata_for_Q3.8FN\\strata-qwen3.8-flash-next-fast.log",
+    "lib_dirs":  [
+                     "G:\\LLM\\Strata_for_Q3.8FN\\engine\\custom-cuda12-sm70"
+                 ],
+    "port":  8080,
+    "cuda":  12,
+    "env":  {
+                "CUDA_DEVICE_ORDER":  "PCI_BUS_ID",
+                "STRATA_HC_Q8":  "1",
+                "STRATA_ROUTE_TAIL_SKIP":  "0",
+                "STRATA_ADAPT_LAG":  "2",
+                "STRATA_CPU_IQ_ALL_EXACT1":  "1",
+                "STRATA_SIDE_MIXER":  "2",
+                "STRATA_ATTN_DAILY":  "1",
+                "STRATA_GR_UP75":  "1",
+                "STRATA_GU_SWIGLU":  "1",
+                "STRATA_QSA_ROWS":  "1",
+                "STRATA_HC_UPMIX":  "1",
+                "STRATA_SPEC_COST":  "1"
+            },
+    "gpu":  [
+                0,
+                2,
+                1
+            ],
+    "gpus_asked":  true,
+    "layer_split":  "auto",
+    "gpu_order":  "as_given",
+    "gpu_roles":  {
+                      "0":  "helper",
+                      "1":  "main",
+                      "2":  "helper"
+                  },
+    "vision":  {
+                   "exe":  "C:\\Users\\epish\\AppData\\Local\\Strata\\components\\engine\\0.1.48-windows-x86_64-cuda-cuda12\\strata-vision.exe",
+                   "mmproj":  "G:\\LLM\\models\\Unsloth-Qwen3.8-Flash-Next-GGUF\\models\\mmproj-Qwen3.8-Flash-Next-BF16.gguf",
+                   "model":  "G:\\LLM\\models\\Unsloth-Qwen3.8-Flash-Next-GGUF\\models\\unsloth-UD-IQ4_XS\\Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf",
+                   "gpu":  false,
+                   "max_tokens":  300,
+                   "threads":  6
+               }
+}

@@ -188,6 +188,25 @@ __global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gat
     if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
 }
 
+__launch_bounds__(QUANT_THREADS, 1)
+__global__ void native_qsa_gate_apply_q8_1_kernel(const float* __restrict__ attn,
+                                                  const float* __restrict__ q_full,
+                                                  Q81Block* __restrict__ y,
+                                                  int head_dim, int n_total) {
+    const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
+    if (i >= n_total) return; // head_dim is a multiple of 32: only whole warps return.
+    const int head = i / head_dim;
+    const int channel = i % head_dim;
+    const float raw = q_full[std::size_t(head) * 2 * head_dim + head_dim + channel];
+    const float xi = attn[i] * (1.0f / (1.0f + expf(-raw)));
+    const float amax = warp_max(fabsf(xi));
+    const float sum = warp_sum(xi);
+    const float d = q8_1_finite(amax / 127.0f);
+    const int8_t q = q8_1_quant(xi, d, amax);
+    y[i / Q8K].qs[i % Q8K] = q;
+    if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
+}
+
 // Exact pinned vec_dot_q5_K_q8_1_impl_vmmq expression and integer dot order.
 __device__ __forceinline__ float q5_q8_dot_impl(
     const int* __restrict__ vl, const int* __restrict__ vh, const int* __restrict__ u,
@@ -1230,7 +1249,17 @@ bool g_multi_exact = true;   // until the upstream layout is timed on an idle GP
 // B6 STRATA_B6_MMVQ_ROWS (lab, default 0 = off): see native_mmvq_set_b6_rows
 // read at first use (not at load): a per-architecture default set at start (nv_defaults.hpp) must be seen
 int g_b6_rows = -1;
-int b6_rows_mode() { if (g_b6_rows < 0) { const char* v = std::getenv("STRATA_B6_MMVQ_ROWS"); g_b6_rows = v ? std::atoi(v) : 0; } return g_b6_rows; }
+int b6_rows_mode() {
+    if (g_b6_rows < 0) {
+        const char* v = std::getenv("STRATA_B6_MMVQ_ROWS");
+#if !defined(__HIPCC__)
+        g_b6_rows = v ? std::atoi(v) : 2;
+#else
+        g_b6_rows = v ? std::atoi(v) : 0;
+#endif
+    }
+    return g_b6_rows;
+}
 
 // S26 STRATA_TSUM=1 (TS): warp 0's NCOLS x ROWS sums as one transposed butterfly (s26_tsum.cuh), bitwise the same
 static bool s26_tsum_on() {
@@ -3109,6 +3138,23 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
     native_swiglu_quantize_q8_1_kernel<<<blocks, QUANT_THREADS, 0,
                                          static_cast<cudaStream_t>(stream)>>>(
         gate, up, static_cast<Q81Block*>(x_q8_1), n_total);
+    launch_check();
+}
+
+void native_qsa_gate_apply_q8_1(const float* attn, const float* q_full, void* x_q8_1,
+                                int n_head, int head_dim, int ncols, void* stream) {
+    if (n_head <= 0 || head_dim <= 0 || head_dim % Q8K != 0)
+        throw std::invalid_argument("native_qsa_gate_apply_q8_1 requires positive n_head and head_dim % 32 == 0");
+    validate_shape(n_head * head_dim, ncols);
+    validate_pointer(attn);
+    validate_pointer(q_full);
+    validate_pointer(x_q8_1);
+    validate_stream(stream);
+    const int n_total = n_head * head_dim * ncols;
+    const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
+    native_qsa_gate_apply_q8_1_kernel<<<blocks, QUANT_THREADS, 0,
+                                        static_cast<cudaStream_t>(stream)>>>(
+        attn, q_full, static_cast<Q81Block*>(x_q8_1), head_dim, n_total);
     launch_check();
 }
 

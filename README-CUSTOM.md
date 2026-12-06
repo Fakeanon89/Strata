@@ -11,4 +11,6 @@ Dedicated Strata build for **Qwen3.8-Flash-Next** (`qwen4exp`) and future **Qwen
 ## Build & Launch
 
 * Build: `call build-strata-sm70.bat` (outputs `engine\custom-cuda12-sm70\strata.exe`)
-* Launch: `run-qwen3.8-flash-next-ud-iq4_xs.bat` (uses `strata-qwen3.8-flash-next-ud-iq4_xs.json`)
+* Launch (`UD-IQ4_XS`): `run-qwen3.8-flash-next-ud-iq4_xs.bat` (uses `strata-qwen3.8-flash-next-ud-iq4_xs.json`)
+* Launch (`UD-Q4_K_XL` + Q8 Engram + Q8->rt MTP + BF16 Vision): `run-qwen3.8-flash-next-ud-q4_k_xl.bat` (uses `strata-qwen3.8-flash-next-ud-q4_k_xl.json`)
+* Helper: `tools/mtp_from_gguf.py` — converts standalone `mtp-Qwen3.8-Flash-Next-Q8_0.gguf` (`blk.48.*`) into Strata's `rt/` runtime format (`experts.bin` + `dense.bin` + `dense.txt`).

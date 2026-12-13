@@ -1505,6 +1505,25 @@ template<> struct B6X<IQ4XSTraits> {
         return d * sumi;
     }
 };
+template<> struct B6X<SmallTraits<Q80Block, 8>> {
+    static constexpr bool ok = true;
+    struct X { int u[2]; float d1; };
+    using W = SmallTraits<Q80Block, 8>::W;
+    __device__ static X xload(const Q81Block* x, int iqs) {
+        X r;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) r.u[i] = reinterpret_cast<const int*>(x->qs)[iqs + i];
+        r.d1 = __low2float(x->ds);
+        return r;
+    }
+    __device__ static W wload(const Q80Block* __restrict__ w, int iqs) { return SmallTraits<Q80Block, 8>::load(w, iqs); }
+    __device__ static float dot(const W& w, const X& x) {
+        int sumi = 0;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) sumi = STRATA_DP4A(w.v[i], x.u[i], sumi);
+        return w.d0 * x.d1 * float(sumi);
+    }
+};
 
 template<typename F, int NCOLS, int ROWS>
 __launch_bounds__(WARPS * WARP, 1)
@@ -1560,6 +1579,10 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
         return false;
     } else {
         if (b6_rows_mode() <= 0 || !g_multi_exact || s26_tsum_on() || n_in / F::DIV < 1) return false;
+        // On sm_86, Q8_0 matrices with wide n_in (e.g. gdn out 6144->2560) are slightly faster in q8_0_rows1 at NCOLS < 8.
+        if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+            if (q8_0_rows1<F>(n_in, n_out) && n_in > 4096 && NCOLS < 8) return false;
+        }
         const int rows = b6_rows_mode() == 1 ? 2 : b6_rows_mode();
         const dim3 threads(WARP, WARPS);
         if (rows == 2)

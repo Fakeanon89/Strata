@@ -8000,6 +8000,28 @@ struct Model::Impl {
     static int ent_cap(const Layer& l) {
         return l.lay.fmt == gg::kFmtMXFP4 && !gg::mx_experts(l.lay) ? kEntMax : kc::kExl3CpuMaxN;
     }
+    struct alignas(64) FlowCnt {   // per-entry cache-line counters: gate/up bands done, h quantized
+        std::atomic<int> gu{0}, q{0};
+    };
+    static void flow_until(const std::atomic<int>& a, int n) {
+        while (a.load(std::memory_order_acquire) < n) cpu_relax();
+    }
+    static const char* ds4_env(const char* name) {
+        std::string s("STRATA_");
+        s += name;
+        if (const char* v = std::getenv(s.c_str())) return v;
+        std::string m("MAYA_");
+        m += name;
+        if (const char* v = std::getenv(m.c_str())) return v;
+        return std::getenv(name);
+    }
+    static bool lane_par_quant() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_LANE_PAR_QUANT");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
     void run_nodes(int n, const std::function<void(int)>* f) {
         for (int X = 0; X < NH; ++X) pools[(size_t) X]->start(n, f[X]);
         pools[0]->help();
@@ -8042,63 +8064,126 @@ struct Model::Impl {
             const int t = en.tok[i];
             return t < kWin ? xq + (size_t) t * xa : xq_extra + (size_t) (en.slot0 + i) * xa;
         };
+        auto x_act_of = [&](int t) -> void* { return xq + (size_t) t * xa; };
+        int xq_tok[kWin];
+        int nq = 0;
         {
             bool done[kWin] = {};
             for (const Ent& en : ents)
                 for (int i = 0; i < en.n; ++i) {
                     const int t = en.tok[i];
-                    if (t < kWin && done[t]) continue;
-                    if (t < kWin) done[t] = true;
-                    gg::mx_quant(x + (size_t) t * ldx, E, (void*) x_act(en, i));
+                    if (t < kWin && !done[t]) {
+                        done[t] = true;
+                        xq_tok[nq++] = t;
+                    } else if (t >= kWin) {
+                        gg::mx_quant(x + (size_t) t * ldx, E, (void*) x_act(en, i));
+                    }
                 }
         }
-        std::function<void(int)> f[4];
-        for (int X = 0; X < NH; ++X)
-            f[X] = [&, X](int j) {
-                const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / GB] : j / GB)];
-                const int r0 = X * FFh + (j % GB) * RB, r1 = std::min(X * FFh + FFh, r0 + RB);
-                const void* ap[gg::kMxCpuMaxN];
-                float yg[gg::kMxCpuMaxN][RB], yu[gg::kMxCpuMaxN][RB];
-                float *gp[gg::kMxCpuMaxN], *up[gg::kMxCpuMaxN];
-                for (int i = 0; i < en.n; ++i) {
-                    ap[i] = x_act(en, i);
-                    gp[i] = yg[i];
-                    up[i] = yu[i];
-                }
-                // (part X's rows, from where they are: a copy's part on node X, or the file's)
-                gg::mx_rows(mx_part_ptr(l, en.e, 0, X), gr, E, r0 - X * FFh, r1 - X * FFh, ap, en.n, gp);
-                gg::mx_rows(mx_part_ptr(l, en.e, 1, X), gr, E, r0 - X * FFh, r1 - X * FFh, ap, en.n, up);
-                for (int i = 0; i < en.n; ++i) {
-                    float* h = band_q ? yg[i] : c_xhd.data() + (size_t) (en.slot0 + i) * FF + r0;
-                    for (int r = r0; r < r1; ++r) {
-                        float gv = yg[i][r - r0], uv = yu[i][r - r0];
-                        if (lim > 0.0f) {
-                            gv = std::min(gv, lim);
-                            uv = std::min(std::max(uv, -lim), lim);
-                        }
-                        h[r - r0] = gv / (1.0f + std::exp(-gv)) * uv;
+        static const bool xq_on = [] {
+            const char* v = ds4_env("DS4_LANE_XQ");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        static const bool flow = ds4_env("DS4_CPU_FLOW") == nullptr || std::atoi(ds4_env("DS4_CPU_FLOW")) != 0;
+        const bool xq_tickets = xq_on && flow && band_q && ne <= kSlots;
+        alignas(64) std::atomic<int> xq_flag[kWin];
+        for (int t = 0; t < kWin; ++t) xq_flag[t].store(0, std::memory_order_relaxed);
+        if (!xq_tickets) {
+            for (int q = 0; q < nq; ++q) {
+                const int t = xq_tok[q];
+                gg::mx_quant(x + (size_t) t * ldx, E, x_act_of(t));
+            }
+        }
+        const int J0 = ne * GB, J2 = ne * DB;
+        auto step0 = [&](int X, int j) {
+            const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / GB] : j / GB)];
+            const int r0 = X * FFh + (j % GB) * RB, r1 = std::min(X * FFh + FFh, r0 + RB);
+            const void* ap[gg::kMxCpuMaxN];
+            float yg[gg::kMxCpuMaxN][RB], yu[gg::kMxCpuMaxN][RB];
+            float *gp[gg::kMxCpuMaxN], *up[gg::kMxCpuMaxN];
+            for (int i = 0; i < en.n; ++i) {
+                ap[i] = x_act(en, i);
+                gp[i] = yg[i];
+                up[i] = yu[i];
+            }
+            gg::mx_rows(mx_part_ptr(l, en.e, 0, X), gr, E, r0 - X * FFh, r1 - X * FFh, ap, en.n, gp);
+            gg::mx_rows(mx_part_ptr(l, en.e, 1, X), gr, E, r0 - X * FFh, r1 - X * FFh, ap, en.n, up);
+            for (int i = 0; i < en.n; ++i) {
+                float* h = band_q ? yg[i] : c_xhd.data() + (size_t) (en.slot0 + i) * FF + r0;
+                for (int r = r0; r < r1; ++r) {
+                    float gv = yg[i][r - r0], uv = yu[i][r - r0];
+                    if (lim > 0.0f) {
+                        gv = std::min(gv, lim);
+                        uv = std::min(std::max(uv, -lim), lim);
                     }
-                    if (band_q) gg::mx_quant_blocks(h, r0 / 32, r1 / 32, hq + (size_t) (en.slot0 + i) * ha, FF);
+                    h[r - r0] = gv / (1.0f + std::exp(-gv)) * uv;
                 }
-            };
-        run_nodes(ne * GB, f);
-        if (!band_q)
-            for (const Ent& en : ents)
-                for (int i = 0; i < en.n; ++i)
-                    gg::mx_quant(c_xhd.data() + (size_t) (en.slot0 + i) * FF, FF, hq + (size_t) (en.slot0 + i) * ha);
+                if (band_q) gg::mx_quant_blocks(h, r0 / 32, r1 / 32, hq + (size_t) (en.slot0 + i) * ha, FF);
+            }
+        };
+        auto step2 = [&](int X, int j) {
+            const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / DB] : j / DB)];
+            const int r0 = X * Eh + (j % DB) * RB, r1 = std::min(X * Eh + Eh, r0 + RB);
+            const void* ap[gg::kMxCpuMaxN];
+            float* yp[gg::kMxCpuMaxN];
+            for (int i = 0; i < en.n; ++i) {
+                ap[i] = hq + (size_t) (en.slot0 + i) * ha;
+                yp[i] = c_yd.data() + (size_t) (en.slot0 + i) * E + r0;
+            }
+            gg::mx_rows(mx_part_ptr(l, en.e, 2, X), dr, FF, r0 - X * Eh, r1 - X * Eh, ap, en.n, yp);
+        };
+        if (!flow || ne > kSlots || !band_q) {
+            std::function<void(int)> f[4];
+            for (int X = 0; X < NH; ++X) f[X] = [&, X](int j) { step0(X, j); };
+            run_nodes(J0, f);
+            if (!band_q)
+                for (const Ent& en : ents)
+                    for (int i = 0; i < en.n; ++i)
+                        gg::mx_quant(c_xhd.data() + (size_t) (en.slot0 + i) * FF, FF, hq + (size_t) (en.slot0 + i) * ha);
+            for (int X = 0; X < NH; ++X) f[X] = [&, X](int j) { step2(X, j); };
+            run_nodes(J2, f);
+            return;
+        }
+        int lpt[kSlots];
+        if (ord == nullptr && ne > 1 && ne <= kSlots) {
+            static const bool lpt_on = [] {
+                const char* v = ds4_env("DS4_LANE_LPT");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            if (lpt_on) {
+                for (int j = 0; j < ne; ++j) lpt[j] = j;
+                std::stable_sort(lpt, lpt + ne, [&](int a, int b) { return ents[(size_t) a].n > ents[(size_t) b].n; });
+                ord = lpt;
+            }
+        }
+        alignas(64) FlowCnt fc[kSlots];
+        for (int j = 0; j < ne; ++j) fc[j].gu.store(0, std::memory_order_relaxed);
+        std::function<void(int)> f[4];
+        const int xq_n = xq_tickets ? nq : 0;
         for (int X = 0; X < NH; ++X)
             f[X] = [&, X](int j) {
-                const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / DB] : j / DB)];
-                const int r0 = X * Eh + (j % DB) * RB, r1 = std::min(X * Eh + Eh, r0 + RB);
-                const void* ap[gg::kMxCpuMaxN];
-                float* yp[gg::kMxCpuMaxN];
-                for (int i = 0; i < en.n; ++i) {
-                    ap[i] = hq + (size_t) (en.slot0 + i) * ha;
-                    yp[i] = c_yd.data() + (size_t) (en.slot0 + i) * E + r0;
+                if (j < xq_n) {
+                    if (X == 0) {
+                        gg::mx_quant(x + (size_t) xq_tok[j] * ldx, E, x_act_of(xq_tok[j]));
+                        xq_flag[xq_tok[j]].store(1, std::memory_order_release);
+                    }
+                    return;
                 }
-                gg::mx_rows(mx_part_ptr(l, en.e, 2, X), dr, FF, r0 - X * Eh, r1 - X * Eh, ap, en.n, yp);
+                j -= xq_n;
+                if (j < J0) {
+                    const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / GB] : j / GB)];
+                    if (xq_n > 0)
+                        for (int i = 0; i < en.n; ++i)
+                            if (en.tok[i] < kWin) flow_until(xq_flag[en.tok[i]], 1);
+                    step0(X, j);
+                    fc[j / GB].gu.fetch_add(1, std::memory_order_release);
+                    return;
+                }
+                j -= J0;
+                flow_until(fc[j / DB].gu, NH * GB);
+                step2(X, j);
             };
-        run_nodes(ne * DB, f);
+        run_nodes(xq_n + J0 + J2, f);
     }
     // ... the low-bit ones (ds4_iq's types): as above, through ggml-cpu's dots (gg::iq_cpu_*) - each token's input
     // quantized once to the weight type's activation (Q8_K) in its c_xh row's bytes, then (h whole) its h the same
@@ -8251,54 +8336,181 @@ struct Model::Impl {
             const int t = en.tok[i];
             return aq + (size_t) (t < kWin ? t : kWin + en.slot0 + i) * E * 4;
         };
+        const bool par_q = lane_par_quant() && !pools.empty();
+        auto x_act_of = [&](int t) -> uint8_t* { return aq + (size_t) t * E * 4; };
+        int xq_tok[kWin];
+        int nq = 0;
         {
             bool done[kWin] = {};
             for (const Ent& en : ents)
                 for (int i = 0; i < en.n; ++i) {
                     const int t = en.tok[i];
-                    if (t < kWin && done[t]) continue;
-                    if (t < kWin) done[t] = true;
-                    gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * ldx, E, x_act(en, i));
+                    if (t < kWin && !done[t]) {
+                        done[t] = true;
+                        xq_tok[nq++] = t;
+                    } else if (t >= kWin) {
+                        gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * ldx, E, x_act(en, i));
+                    }
                 }
+            const int nb = fm.gu_blk > 0 ? E / fm.gu_blk : 0;
+            if (par_q && nb > 0 && nq * nb > 1) {
+                struct QaItem {
+                    const float* src;
+                    uint8_t* dst;
+                };
+                std::vector<QaItem> qa;
+                qa.reserve((size_t) nq);
+                for (int q = 0; q < nq; ++q)
+                    qa.push_back({x + (size_t) xq_tok[q] * ldx, x_act_of(xq_tok[q])});
+                const int nqa = (int) qa.size();
+                const int W = std::max(1, pools[0]->size());
+                const int bpb = std::max(2, (nqa * nb + W - 1) / W), jpt = (nb + bpb - 1) / bpb;
+                pools[0]->run(nqa * jpt, [&](int j) {
+                    const int it = j / jpt, b0 = (j % jpt) * bpb, cnt = std::min(bpb, nb - b0);
+                    gg::iq_cpu_quant(fm.gu_act, qa[(size_t) it].src + (size_t) b0 * fm.gu_blk, cnt * fm.gu_blk,
+                                     qa[(size_t) it].dst + (size_t) b0 * fm.gu_blk_bytes);
+                });
+            }
+        }
+        static const bool xq_on = [] {
+            const char* v = ds4_env("DS4_LANE_XQ");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        static const bool flow = ds4_env("DS4_CPU_FLOW") == nullptr || std::atoi(ds4_env("DS4_CPU_FLOW")) != 0;
+        static const bool flow_check = flow && std::getenv("DS4_CPU_FLOW_CHECK") != nullptr;
+        const bool xq_tickets = !par_q && xq_on && flow && ne <= kSlots;
+        alignas(64) std::atomic<int> xq_flag[kWin];
+        for (int t = 0; t < kWin; ++t) xq_flag[t].store(0, std::memory_order_relaxed);
+        if (!par_q && !xq_tickets) {
+            for (int q = 0; q < nq; ++q) {
+                const int t = xq_tok[q];
+                gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * ldx, E, x_act_of(t));
+            }
         }
         double tq1 = now_ms(); if (cpulog) t_q1 += tq1 - tp1;
-        std::function<void(int)> f[4];
-        for (int X = 0; X < NH; ++X)
-            f[X] = [&, X](int j) {
-                const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / GB] : j / GB)];
-                const int r0 = X * FFh + (j % GB) * RB, r1 = std::min(X * FFh + FFh, r0 + RB);
-                const void* ap[kEntMax];
-                float* hp[kEntMax];
-                for (int i = 0; i < en.n; ++i) {
-                    ap[i] = x_act(en, i);
-                    hp[i] = c_xhd.data() + (size_t) (en.slot0 + i) * FF + (size_t) X * FFh;   // (part X's rows of h)
-                }
-                // (part X's rows, from where they are: a copy's part on node X, or the file's - whole rows, so any
-                // block size of the type)
-                gg::iq_cpu_gate_up(fm, mx_part_ptr(l, en.e, 0, X), mx_part_ptr(l, en.e, 1, X), ap, en.n, hp,
-                                   r0 - X * FFh, r1 - X * FFh, lim);
-            };
-        run_nodes(ne * GB, f);
-        double tr1 = now_ms(); if (cpulog) t_r1 += tr1 - tq1;
-        for (const Ent& en : ents)
+        const int J0 = ne * GB, J2 = ne * DB;
+        auto step0 = [&](int X, int j) {
+            const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / GB] : j / GB)];
+            const int r0 = X * FFh + (j % GB) * RB, r1 = std::min(X * FFh + FFh, r0 + RB);
+            const void* ap[kEntMax];
+            float* hp[kEntMax];
+            for (int i = 0; i < en.n; ++i) {
+                ap[i] = x_act(en, i);
+                hp[i] = c_xhd.data() + (size_t) (en.slot0 + i) * FF + (size_t) X * FFh;
+            }
+            gg::iq_cpu_gate_up(fm, mx_part_ptr(l, en.e, 0, X), mx_part_ptr(l, en.e, 1, X), ap, en.n, hp,
+                               r0 - X * FFh, r1 - X * FFh, lim);
+        };
+        auto step1 = [&](int j) {
+            const Ent& en = ents[(size_t) (ord != nullptr ? ord[j] : j)];
             for (int i = 0; i < en.n; ++i)
                 gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) (en.slot0 + i) * FF, FF,
                                  aq + (size_t) (kWin + en.slot0 + i) * E * 4);
-        double tq2 = now_ms(); if (cpulog) t_q2 += tq2 - tr1;
-        for (int X = 0; X < NH; ++X)
-            f[X] = [&, X](int j) {
-                const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / DB] : j / DB)];
-                const int r0 = X * Eh + (j % DB) * RB, r1 = std::min(X * Eh + Eh, r0 + RB);
-                const void* hp[kEntMax];
-                float* yp[kEntMax];
-                for (int i = 0; i < en.n; ++i) {
-                    hp[i] = aq + (size_t) (kWin + en.slot0 + i) * E * 4;
-                    yp[i] = c_yd.data() + (size_t) (en.slot0 + i) * E + (size_t) X * Eh;   // (part X's rows of it)
+        };
+        auto step2 = [&](int X, int j) {
+            const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / DB] : j / DB)];
+            const int r0 = X * Eh + (j % DB) * RB, r1 = std::min(X * Eh + Eh, r0 + RB);
+            const void* hp[kEntMax];
+            float* yp[kEntMax];
+            for (int i = 0; i < en.n; ++i) {
+                hp[i] = aq + (size_t) (kWin + en.slot0 + i) * E * 4;
+                yp[i] = c_yd.data() + (size_t) (en.slot0 + i) * E + (size_t) X * Eh;
+            }
+            gg::iq_cpu_down(fm, mx_part_ptr(l, en.e, 2, X), hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);
+        };
+        double tr1 = tq1, tq2 = tq1;
+        auto run_steps = [&] {
+            std::function<void(int)> f[4];
+            for (int X = 0; X < NH; ++X) f[X] = [&, X](int j) { step0(X, j); };
+            run_nodes(J0, f);
+            tr1 = now_ms(); if (cpulog) t_r1 += tr1 - tq1;
+            const int nb = fm.d_blk > 0 ? FF / fm.d_blk : 0;
+            if (par_q && nb > 0 && ne * nb > 1 && !pools.empty()) {
+                constexpr int kBpb = 2;
+                const int jpt = (nb + kBpb - 1) / kBpb;
+                std::vector<int> slots;
+                for (const Ent& en : ents)
+                    for (int i = 0; i < en.n; ++i) slots.push_back(en.slot0 + i);
+                const int nsl = (int) slots.size();
+                pools[0]->run(nsl * jpt, [&](int j) {
+                    const int sl = slots[(size_t) (j / jpt)], b0 = (j % jpt) * kBpb, cnt = std::min(kBpb, nb - b0);
+                    gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) sl * FF + (size_t) b0 * fm.d_blk,
+                                     cnt * fm.d_blk, aq + (size_t) (kWin + sl) * E * 4 + (size_t) b0 * fm.d_blk_bytes);
+                });
+            } else {
+                for (int j = 0; j < ne; ++j) step1(j);
+            }
+            tq2 = now_ms(); if (cpulog) t_q2 += tq2 - tr1;
+            for (int X = 0; X < NH; ++X) f[X] = [&, X](int j) { step2(X, j); };
+            run_nodes(J2, f);
+            if (cpulog) t_r2 += now_ms() - tq2;
+        };
+        if (!flow || ne > kSlots || par_q) {
+            run_steps();
+        } else {
+            int lpt[kSlots];
+            if (ord == nullptr && ne > 1 && ne <= kSlots) {
+                static const bool lpt_on = [] {
+                    const char* v = ds4_env("DS4_LANE_LPT");
+                    return v == nullptr || std::atoi(v) != 0;
+                }();
+                if (lpt_on) {
+                    for (int j = 0; j < ne; ++j) lpt[j] = j;
+                    std::stable_sort(lpt, lpt + ne, [&](int a, int b) { return ents[(size_t) a].n > ents[(size_t) b].n; });
+                    ord = lpt;
                 }
-                gg::iq_cpu_down(fm, mx_part_ptr(l, en.e, 2, X), hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);
-            };
-        run_nodes(ne * DB, f);
-        if (cpulog) t_r2 += now_ms() - tq2;
+            }
+            alignas(64) FlowCnt fc[kSlots];
+            for (int j = 0; j < ne; ++j) fc[j].gu.store(0, std::memory_order_relaxed), fc[j].q.store(0, std::memory_order_relaxed);
+            std::function<void(int)> f[4];
+            const int xq_n = xq_tickets ? nq : 0;
+            for (int X = 0; X < NH; ++X)
+                f[X] = [&, X](int j) {
+                    if (j < xq_n) {
+                        if (X == 0) {
+                            gg::iq_cpu_quant(fm.gu_act, x + (size_t) xq_tok[j] * ldx, E, x_act_of(xq_tok[j]));
+                            xq_flag[xq_tok[j]].store(1, std::memory_order_release);
+                        }
+                        return;
+                    }
+                    j -= xq_n;
+                    if (j < J0) {
+                        const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / GB] : j / GB)];
+                        if (xq_n > 0)
+                            for (int i = 0; i < en.n; ++i)
+                                if (en.tok[i] < kWin) flow_until(xq_flag[en.tok[i]], 1);
+                        step0(X, j);
+                        fc[j / GB].gu.fetch_add(1, std::memory_order_release);
+                        return;
+                    }
+                    j -= J0;
+                    if (j < ne) {
+                        if (X == 0) {
+                            flow_until(fc[j].gu, NH * GB);
+                            step1(j);
+                            fc[j].q.store(1, std::memory_order_release);
+                        }
+                        return;
+                    }
+                    j -= ne;
+                    flow_until(fc[j / DB].q, 1);
+                    step2(X, j);
+                };
+            run_nodes(xq_n + J0 + ne + J2, f);
+            if (cpulog) t_r2 += now_ms() - tq1;
+            if (flow_check) {
+                int rows = 0;
+                for (const Ent& en : ents) rows = std::max(rows, en.slot0 + en.n);
+                const std::vector<float> y0(c_yd.begin(), c_yd.begin() + (size_t) rows * E);
+                run_steps();
+                const bool bad = std::memcmp(y0.data(), c_yd.data(), y0.size() * 4) != 0;
+                static std::atomic<long long> calls{0}, diffs{0};
+                if (bad) ++diffs;
+                const long long nc = ++calls;
+                if (nc % 256 == 0 || bad)
+                    std::fprintf(stderr, "ds4: CPU flow check (iq): %lld calls, %lld differed\n", nc, diffs.load());
+            }
+        }
         {   // DS4_PROF: where the CPU lane's time goes (act prep + prefetch, gate/up, h quant, down), summed
             static const bool on = std::getenv("DS4_PROF") != nullptr;
             if (on) {
@@ -9612,22 +9824,28 @@ struct Model::Impl {
                 if (ahead_order && !ahead_for.empty() && ahead_for[(size_t) li] == next && ents.size() > 1 &&
                     ents.size() <= (size_t) (kWin * kPicks)) {
                     const uint8_t* fa = ahead_fl.data() + (size_t) li * 1024;
-                    int n = 0;
-                    for (int pass = 0; pass < 2; ++pass)
+                    int n = 0, n_early = 0;
+                    for (int pass = 0; pass < 2; ++pass) {
                         for (size_t q = 0; q < ents.size(); ++q) {
                             const int e = ents[q].e;
                             const bool early = !file_read(l, e) || (fa[e] & 8) != 0;
                             if (early == (pass == 0)) ord[n++] = (int) q;
                         }
-                    po = ord;
+                        if (pass == 0) n_early = n;
+                    }
+                    // Pass lookahead order only when it actually splits early vs late; otherwise keep LPT sorting.
+                    if (n_early > 0 && n_early < (int) ents.size()) po = ord;
                 }
                 static const bool lane_skip = std::getenv("DS4_LANE_SKIP") != nullptr;   // (timing oracle: the lane's compute left out; rp.cpu stays 0)
                 if (!ents.empty() && lane_skip) { for (int t = 0; t < T; ++t) rp.cpu[t] = 0; }
                 else if (!ents.empty()) {
+                    const int64_t misses0 = store ? store->stats().misses.load(std::memory_order_relaxed) : 0;
                     const double tc = now_ms();
                     cpu_experts(l, &r.x[0][0], ents, (size_t) kMaxDim, po);
                     lt.c_ms = now_ms() - tc;
                     lt.n_cpu = (int) ents.size();
+                    if (store && store->stats().misses.load(std::memory_order_relaxed) != misses0) lt.warm = false;
+                    if (T > 1 && nslots != (int) ents.size()) lt.warm = false;
                     const int D = g.dim;
                     for (int t = 0; t < T; ++t) {
                         bool any = false;
@@ -9793,6 +10011,12 @@ struct Model::Impl {
         return std::string(STRATA_VERSION) + " " + __DATE__ + " " + __TIME__ + " | " + o.pack + " | " + bus + " " +
                prop.name;
     }
+    std::string lane_scope_key(int di) const {
+        std::string k = lane_dev_key(di);
+        if (o.cpu_threads > 0) k += " | t" + std::to_string(o.cpu_threads);
+        if (o.ssd_cache_gb != 0.0) k += " | store";
+        return k;
+    }
     void lane_put(const std::string& key, const std::string& vals) {
         if (!ln_file.empty())
             pcie::cal_put(ln_file, key, vals,
@@ -9825,7 +10049,7 @@ struct Model::Impl {
             CK(mem_info(&fr, &tot));
             const double room = std::max(0.0, (double) fr - (double) ((size_t) o.reserve_mib << 20)) * o.vram_experts;
             if (exp_b <= room) continue;   // (every expert of its layers fits)
-            if (ln_force.empty() && pcie::cal_get(ln_file, lane_dev_key((int) di) + " | lane") == "off") continue;
+            if (ln_force.empty() && pcie::cal_get(ln_file, lane_scope_key((int) di) + " | lane") == "off") continue;
             void* v = nullptr;
             if (cudaMalloc(&v, (size_t) D.slots * stride) != cudaSuccess) {   // (none: this GPU's CPU lane alone)
                 cudaGetLastError();
@@ -10087,7 +10311,6 @@ struct Model::Impl {
             ln_job.ab = -1;
         }
         lt.t0 = now_ms();
-        lt.warm = false;   // (lane_answer: no timing of a window's CPU lane)
         const LaneDev& D = ln_dev[(size_t) C.dev];
         // the window's distinct experts: (tokens, expert), in RAM ones the candidates
         std::vector<std::pair<int, int>> ex;   // (-tokens, expert)
@@ -10104,6 +10327,7 @@ struct Model::Impl {
                 a = b;
             }
         }
+        lt.warm = (n_cold == 0);
         std::sort(ex.begin(), ex.end());
         const pcie::Costs& k = C.cost;
         int ns = 0;
@@ -10196,7 +10420,7 @@ struct Model::Impl {
         bool off = true;   // (every class of its GPU off: the next start takes no slots there)
         for (const LaneCls& K : ln_cls)
             if (K.dev == C.dev && K.stream && pcie::verdicts_allow(K.ab[0].verdict, K.ab[1].verdict, K.cold)) off = false;
-        if (off) lane_put(lane_dev_key(C.dev) + " | lane", "off");
+        if (off) lane_put(lane_scope_key(C.dev) + " | lane", "off");
     }
 
     // decode's check over whole decode steps (#329): lane_ab times one layer's lanes, where the split wins - and the
@@ -10268,7 +10492,7 @@ struct Model::Impl {
             for (const LaneCls& C : ln_cls)
                 if (C.stream && std::find(seen.begin(), seen.end(), C.dev) == seen.end()) {
                     seen.push_back(C.dev);
-                    lane_put(lane_dev_key(C.dev) + " | lane", "off");
+                    lane_put(lane_scope_key(C.dev) + " | lane", "off");
                 }
         }
     }
@@ -10678,10 +10902,14 @@ struct Model::Impl {
             }
         }
         int n_on = 0;
+        std::vector<char> dev_timed_ok(ln_dev.size(), 0);
+        for (const LaneCls& C : ln_cls)
+            if (C.cost.ok() && (size_t) C.dev < dev_timed_ok.size()) dev_timed_ok[(size_t) C.dev] = 1;
         for (size_t di = 0; di < ln_dev.size(); ++di) {
             LaneDev& D = ln_dev[di];
             if (D.vram == nullptr || hold) continue;
-            if (ln_force.empty()) lane_put(lane_dev_key((int) di) + " | lane", D.on ? "on" : "off");
+            if (ln_force.empty() && (D.on || dev_timed_ok[di]))
+                lane_put(lane_scope_key((int) di) + " | lane", D.on ? "on" : "off");
             if (!D.on || D.direct) lane_free((int) di);
             n_on += D.on;
         }

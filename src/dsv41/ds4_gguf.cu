@@ -122,6 +122,171 @@ __global__ void __launch_bounds__(kThreads) bf16_mv_kernel(const BfJobs J) {
 }
 
 
+// bf16_mv_kernel with R rows a warp (VEC only): loads activations once for R rows per warp, streaming weights past L1.
+// Same fmaf chain and warp_sum order -> bit-identical to bf16_mv_kernel (STRATA_DS4_BF16_ROWS / MAYA_DS4_BF16_ROWS).
+__device__ __forceinline__ uint4 bf_ldcs(const uint16_t* p) {
+#if defined(STRATA_USE_HIP)
+    return *(const uint4*) p;
+#else
+    return __ldcs((const uint4*) p);
+#endif
+}
+template <int NC, int R>
+__global__ void __launch_bounds__(kThreads) bf16_mv_rows_kernel(const BfJobs J) {
+    const BfJob& b = J.j[blockIdx.y];
+    const int row0 = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * R, lane = threadIdx.x & 31;
+    if (row0 >= b.n) return;
+    const int nr = min(R, b.n - row0);
+    const uint16_t* w = (const uint16_t*) b.w + (size_t) row0 * b.ld;
+    float acc[R][NC];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[r][c] = 0.0f;
+    for (int i = lane * 8; i < b.k; i += 256) {
+        uint4 q[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            if (r < nr) q[r] = bf_ldcs(w + (size_t) r * b.ld + i);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (c < b.ncol) {
+                const float4* xp = (const float4*) (b.x + c * b.xcs + i);
+                const float4 x0 = __ldg(xp), x1 = __ldg(xp + 1);
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+                    if (r < nr) {
+                        const float wf[8] = {__uint_as_float(q[r].x << 16), __uint_as_float(q[r].x & 0xffff0000u),
+                                             __uint_as_float(q[r].y << 16), __uint_as_float(q[r].y & 0xffff0000u),
+                                             __uint_as_float(q[r].z << 16), __uint_as_float(q[r].z & 0xffff0000u),
+                                             __uint_as_float(q[r].w << 16), __uint_as_float(q[r].w & 0xffff0000u)};
+                        float a = acc[r][c];
+                        a = fmaf(wf[0], x0.x, a);
+                        a = fmaf(wf[1], x0.y, a);
+                        a = fmaf(wf[2], x0.z, a);
+                        a = fmaf(wf[3], x0.w, a);
+                        a = fmaf(wf[4], x1.x, a);
+                        a = fmaf(wf[5], x1.y, a);
+                        a = fmaf(wf[6], x1.z, a);
+                        a = fmaf(wf[7], x1.w, a);
+                        acc[r][c] = a;
+                    }
+            }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (r < nr && c < b.ncol) {
+                const float v = warp_sum(acc[r][c]);
+                if (lane == 0)
+                    b.y[c * b.ycs + row0 + r] = b.alpha * v + (b.bias != nullptr ? b.bias[row0 + r] : 0.0f);
+            }
+}
+
+// Opt-in Tensor Core BF16 GEMV (sm_80+, CUDA only: STRATA_DS4_BF16_TC=1 for 3+ cols, =2 for all cols).
+__device__ __forceinline__ void bf16x3_split(float u, float v, uint32_t& h, uint32_t& m, uint32_t& l) {
+#if !defined(STRATA_USE_HIP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
+    const __nv_bfloat16 uh = __float2bfloat16_rn(u), vh = __float2bfloat16_rn(v);
+    const float ur = u - __bfloat162float(uh), vr = v - __bfloat162float(vh);
+    const __nv_bfloat16 um = __float2bfloat16_rn(ur), vm = __float2bfloat16_rn(vr);
+    const __nv_bfloat16 ul = __float2bfloat16_rn(ur - __bfloat162float(um)),
+                        vl = __float2bfloat16_rn(vr - __bfloat162float(vm));
+    h = (uint32_t) __bfloat16_as_ushort(uh) | ((uint32_t) __bfloat16_as_ushort(vh) << 16);
+    m = (uint32_t) __bfloat16_as_ushort(um) | ((uint32_t) __bfloat16_as_ushort(vm) << 16);
+    l = (uint32_t) __bfloat16_as_ushort(ul) | ((uint32_t) __bfloat16_as_ushort(vl) << 16);
+#else
+    (void) u, (void) v;
+    h = m = l = 0;
+#endif
+}
+__device__ __forceinline__ void mma_bf16_16816(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                               uint32_t b0, uint32_t b1) {
+#if !defined(STRATA_USE_HIP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void) d, (void) a0, (void) a1, (void) a2, (void) a3, (void) b0, (void) b1;
+#endif
+}
+template <int NT>
+__global__ void __launch_bounds__(256) bf16_tc_kernel(const BfJobs J) {
+#if !defined(STRATA_USE_HIP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
+    __shared__ float red[8][16][8 * NT];
+    const BfJob& b = J.j[blockIdx.y];
+    const int row0 = blockIdx.x * 16;
+    if (row0 >= b.n) return;
+    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5, g = lane >> 2, c = lane & 3;
+    const int ra = row0 + g, rb = row0 + g + 8;
+    const bool oka = ra < b.n, okb = rb < b.n;
+    const uint16_t* wa = (const uint16_t*) b.w + (size_t) min(ra, b.n - 1) * b.ld + 16 * c;
+    const uint16_t* wb = (const uint16_t*) b.w + (size_t) min(rb, b.n - 1) * b.ld + 16 * c;
+    float hi[NT][4], lo[NT][4];
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) hi[t][i] = lo[t][i] = 0.0f;
+    for (int ch = wp; ch < b.k / 64; ch += 8) {
+        const int k0 = ch * 64;
+        uint4 A0 = make_uint4(0, 0, 0, 0), A1 = A0, B0 = A0, B1 = A0;
+        if (oka) A0 = bf_ldcs(wa + k0), A1 = bf_ldcs(wa + k0 + 8);
+        if (okb) B0 = bf_ldcs(wb + k0), B1 = bf_ldcs(wb + k0 + 8);
+        const uint32_t ar[8] = {A0.x, A0.y, A0.z, A0.w, A1.x, A1.y, A1.z, A1.w};
+        const uint32_t br[8] = {B0.x, B0.y, B0.z, B0.w, B1.x, B1.y, B1.z, B1.w};
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const int col = t * 8 + g;
+            float f[16];
+            if (col < b.ncol) {
+                const float4* xp = (const float4*) (b.x + (size_t) col * b.xcs + k0 + 16 * c);
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const float4 v = __ldg(xp + q);
+                    f[4 * q] = v.x, f[4 * q + 1] = v.y, f[4 * q + 2] = v.z, f[4 * q + 3] = v.w;
+                }
+            } else {
+#pragma unroll
+                for (int q = 0; q < 16; ++q) f[q] = 0.0f;
+            }
+            float ch_hi[4] = {0.0f, 0.0f, 0.0f, 0.0f}, ch_lo[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (int st = 0; st < 4; ++st) {
+                uint32_t h0, m0, l0, h1, m1, l1;
+                bf16x3_split(f[4 * st], f[4 * st + 1], h0, m0, l0);
+                bf16x3_split(f[4 * st + 2], f[4 * st + 3], h1, m1, l1);
+                const uint32_t a0 = ar[2 * st], a1 = br[2 * st], a2 = ar[2 * st + 1], a3 = br[2 * st + 1];
+                mma_bf16_16816(ch_hi, a0, a1, a2, a3, h0, h1);
+                mma_bf16_16816(ch_lo, a0, a1, a2, a3, m0, m1);
+                mma_bf16_16816(ch_lo, a0, a1, a2, a3, l0, l1);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) hi[t][i] += ch_hi[i], lo[t][i] += ch_lo[i];
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        red[wp][g][t * 8 + 2 * c] = hi[t][0] + lo[t][0];
+        red[wp][g][t * 8 + 2 * c + 1] = hi[t][1] + lo[t][1];
+        red[wp][g + 8][t * 8 + 2 * c] = hi[t][2] + lo[t][2];
+        red[wp][g + 8][t * 8 + 2 * c + 1] = hi[t][3] + lo[t][3];
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e < 16 * 8 * NT; e += 256) {
+        const int r = e / (8 * NT), col = e % (8 * NT);
+        if (row0 + r >= b.n || col >= b.ncol) continue;
+        float v = 0.0f;
+#pragma unroll
+        for (int q = 0; q < 8; ++q) v += red[q][r][col];
+        b.y[(size_t) col * b.ycs + row0 + r] = b.alpha * v + (b.bias != nullptr ? b.bias[row0 + r] : 0.0f);
+    }
+#else
+    (void) J;
+#endif
+}
+
+
 __global__ void q8_rows_kernel(const uint8_t* __restrict__ w, size_t ld, int k, int n, uint16_t* __restrict__ dst,
                                bool bf16) {
     const size_t total = (size_t) n * (size_t) k;
@@ -1187,6 +1352,45 @@ bool iq_args(const x3::ExpertLayout& lay, int n_embd, int n_ff, float limit, iq:
     }
     return true;
 }
+bool bf16_tc_dev() {
+#if !defined(STRATA_USE_HIP)
+    int dev = 0, major = 0;
+    return cudaGetDevice(&dev) == cudaSuccess &&
+           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 8;
+#else
+    return false;
+#endif
+}
+bool bf16_tc_ok(const BfJobs& J, int nj) {
+    for (int i = 0; i < nj; ++i) {
+        const BfJob& b = J.j[i];
+        if (b.k % 64 != 0 || b.ld % 8 != 0 || ((uintptr_t) b.w & 15) != 0 || ((uintptr_t) b.x & 15) != 0 ||
+            (b.ncol > 1 && b.xcs % 4 != 0) || b.ncol > 16)
+            return false;
+    }
+    return true;
+}
+template <int NC>
+int bf16_rows(int max_n, int nj) {
+    static const int want = [] {
+        const char* v = std::getenv("STRATA_DS4_BF16_ROWS");
+        if (v == nullptr) v = std::getenv("MAYA_DS4_BF16_ROWS");
+        if (v == nullptr) v = std::getenv("DS4_BF16_ROWS");
+        return v != nullptr ? std::atoi(v) : 0;
+    }();
+    static const int sms = [] {
+        int dev = 0, n = 0;
+        return cudaGetDevice(&dev) == cudaSuccess &&
+                       cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && n > 0
+                   ? n
+                   : 80;
+    }();
+    if (NC < 2 || want == 1) return 1;
+    if (want >= 2) return want >= 4 ? 4 : 2;
+    int r = NC >= 16 ? 2 : NC >= 4 ? 4 : 2;
+    while (r > 1 && (long long) ((max_n + kWarps * r - 1) / (kWarps * r)) * nj < 2LL * sms) r /= 2;
+    return r;
+}
 template <int NC>
 void mv_launch(int f, const BfJobs& J, int nj, int max_n, bool vec, cudaStream_t s) {
     const dim3 grid((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
@@ -1211,7 +1415,26 @@ void mv_launch(int f, const BfJobs& J, int nj, int max_n, bool vec, cudaStream_t
         if (vec && max_n > 0 && nj > 0 &&
             ::strata::dsv41::metal_host::mx_mv((const void*) &J, nj, max_n, sizeof(BfJob), 0)) return;
 #endif
-        if (vec) strata_ds4_launch(bf16_mv_kernel<NC, true>, grid, kThreads, 0, s, J);
+        static const int tc = [] {
+            const char* v = std::getenv("STRATA_DS4_BF16_TC");
+            if (v == nullptr) v = std::getenv("MAYA_DS4_BF16_TC");
+            if (v == nullptr) v = std::getenv("DS4_BF16_TC");
+            return v != nullptr ? std::atoi(v) : 0;
+        }();
+        if (tc > 0 && (NC >= 4 || tc >= 2) && bf16_tc_ok(J, nj) && bf16_tc_dev()) {
+            const dim3 grid_tc((unsigned) ((max_n + 15) / 16), (unsigned) nj);
+            if (NC <= 8) strata_ds4_launch(bf16_tc_kernel<1>, grid_tc, 256, 0, s, J);
+            else strata_ds4_launch(bf16_tc_kernel<2>, grid_tc, 256, 0, s, J);
+            return;
+        }
+        const int r = vec ? bf16_rows<NC>(max_n, nj) : 1;
+        if (r == 4)
+            strata_ds4_launch(bf16_mv_rows_kernel<NC, 4>,
+                              dim3((unsigned) ((max_n + kWarps * 4 - 1) / (kWarps * 4)), (unsigned) nj), kThreads, 0, s, J);
+        else if (r == 2)
+            strata_ds4_launch(bf16_mv_rows_kernel<NC, 2>,
+                              dim3((unsigned) ((max_n + kWarps * 2 - 1) / (kWarps * 2)), (unsigned) nj), kThreads, 0, s, J);
+        else if (vec) strata_ds4_launch(bf16_mv_kernel<NC, true>, grid, kThreads, 0, s, J);
         else strata_ds4_launch(bf16_mv_kernel<NC, false>, grid, kThreads, 0, s, J);
     }
 }

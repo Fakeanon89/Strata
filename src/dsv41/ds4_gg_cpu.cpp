@@ -68,6 +68,15 @@ bool gg_cpu_fmt(int tg, int td, int n_embd, int n_ff, IqCpu& f, std::string& err
     f.d_row = row_size(td, n_ff);
     f.act_bytes = row_size(f.gu_act, n_embd);
     f.h_bytes = row_size(f.d_act, n_ff);
+    const int qk_q8k = (int) ggml_blck_size(GGML_TYPE_Q8_K);
+    if (f.gu_act == GGML_TYPE_Q8_K && qk_q8k > 0 && n_embd % qk_q8k == 0) {
+        f.gu_blk = qk_q8k;
+        f.gu_blk_bytes = ggml_type_size(GGML_TYPE_Q8_K);
+    }
+    if (f.d_act == GGML_TYPE_Q8_K && qk_q8k > 0 && n_ff % qk_q8k == 0) {
+        f.d_blk = qk_q8k;
+        f.d_blk_bytes = ggml_type_size(GGML_TYPE_Q8_K);
+    }
     return true;
 }
 

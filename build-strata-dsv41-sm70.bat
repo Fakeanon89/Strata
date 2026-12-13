@@ -7,17 +7,24 @@ echo =====================================================================
 echo  Build Strata DSV41 Engine with sm_70 (Tesla V100), sm_86, sm_89
 echo =====================================================================
 
+rem Initialize MSVC toolchain if cl.exe is not in PATH
+where cl >nul 2>&1
+if not errorlevel 1 goto :msvc_ok
+set "VS_VCVARS=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+if exist "%VS_VCVARS%" call "%VS_VCVARS%" >nul
+:msvc_ok
+
 rem Locate Ninja
 where ninja >nul 2>&1
-if errorlevel 1 (
-    set "VS_NINJA=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
-    if exist "%VS_NINJA%" (
-        set "PATH=%PATH%;C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
-        echo Using Ninja from Visual Studio Build Tools...
-    ) else (
-        echo [WARNING] Ninja not found in PATH or VS Build Tools. CMake will use default generator.
-    )
+if not errorlevel 1 goto :ninja_ok
+set "VS_NINJA=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
+if exist "%VS_NINJA%" (
+    echo Using Ninja from Visual Studio Build Tools...
+    set "PATH=%PATH%;C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
+) else (
+    echo [WARNING] Ninja not found in PATH or VS Build Tools. CMake will use default generator.
 )
+:ninja_ok
 
 set "BUILD_DIR=build-dsv41-sm70"
 set "OUT_DIR=engine-dsv41\custom-cuda12-sm70"

@@ -2616,6 +2616,13 @@ int main(int argc, char** argv) {
     }
     if (o.profile.empty()) o.profile = o.pack + "/expert-profile.bin";   // "none": no profile
     if (o.profile == "none") o.profile.clear();
+    if ((!prof_ids.empty() || !score_ids.empty()) && std::getenv("DS4_LANE_CAL") == nullptr) {
+#if defined(_WIN32)
+        _putenv_s("DS4_LANE_CAL", "none");
+#else
+        setenv("DS4_LANE_CAL", "none", 1);
+#endif
+    }
     o.vision_only = !enc_rgb.empty();
     o.vision_lazy = serve_mode && !vision_resident && !o.vision_only;   // (--vision-lazy is the same as the default; kept for configs that name it)
     strata::ds4::Model m;

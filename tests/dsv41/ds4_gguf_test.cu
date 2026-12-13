@@ -244,6 +244,18 @@ void test_mv(cudaStream_t s) {
                     const bool same = std::memcmp(y1.data(), y.data(), (size_t) n * 4) == 0;
                     if (!same) ++g_fail;
                     std::printf("%-44s %s\n", "  ... one activation alone, bit for bit", same ? "ok" : "FAIL");
+                    if (fmt == gg::kFmtBF16)
+                        for (const size_t odd : {(size_t) 1, (size_t) 3}) {
+                            j.xf_cs = (size_t) k + odd;
+                            CU(cudaMemset(dy1, 0, (size_t) n * 4));
+                            gg::mv(&j, 1, s);
+                            CU(cudaStreamSynchronize(s));
+                            const std::vector<float> y2 = host(dy1, n);
+                            const bool same2 = std::memcmp(y2.data(), y.data(), (size_t) n * 4) == 0;
+                            if (!same2) ++g_fail;
+                            std::printf("  ... alone, unused stride %zu mod 4, bit for bit %s\n", odd, same2 ? "ok" : "FAIL");
+                        }
+                    j.xf_cs = xcs;
                     cudaFree(dy1);
                 }
                 cudaFree(dx), cudaFree(db), cudaFree(dy), cudaFree(dw);
